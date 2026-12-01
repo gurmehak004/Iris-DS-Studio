@@ -1402,9 +1402,16 @@ elif S["step"] == "data_cleaning":
                 target_col_val = S.get("target_col")
                 strat = None
                 if target_col_val and target_col_val in df.columns:
-                    s_t = df[target_col_val].dropna()
-                    if s_t.nunique() <= 10 and (s_t.value_counts() >= 2).all():
-                        strat = df[target_col_val]
+                    target_values = df[target_col_val]
+                    counts = target_values.value_counts(dropna=True)
+                    test_size = int(np.ceil(len(df) * 0.20))
+                    train_size = len(df) - test_size
+                    if (
+                        target_values.notna().all()
+                        and 1 < len(counts) <= min(test_size, train_size)
+                        and (counts >= 2).all()
+                    ):
+                        strat = target_values
                 tr_sub, ts_sub = train_test_split(df, test_size=0.20, random_state=42, stratify=strat)
                 S["train_df"] = tr_sub.reset_index(drop=True)
                 S["test_df"] = ts_sub.reset_index(drop=True)
@@ -1416,7 +1423,7 @@ elif S["step"] == "data_cleaning":
             else:
                 S["train_test_split_enabled"] = False
                 if S.get("train_df") is not None and S.get("test_df") is not None:
-                    S["df"] = pd.concat([S["train_df"], S["test_df"]], ignore_index=True)
+                    S["df"] = pd.concat([S["df"], S["test_df"]], ignore_index=True)
                 S["train_df"] = None
                 S["test_df"] = None
                 S["quality"] = cached_quality_report(S["df"], _col_types_key(S["col_types"]))
@@ -2687,7 +2694,8 @@ elif S["step"] == "communication":
         "<div style='color:#475569; font-size:0.88rem; margin-bottom:16px; line-height:1.6;'>"
         "Train, validate, and compare baseline machine learning models directly on your active prepared dataset. "
         "Evaluates <strong>Ridge/Logistic Regression</strong>, <strong>Random Forest</strong>, and <strong>XGBoost</strong> "
-        "with automated preprocessing, leakage-free validation, and diagnostic visualizations."
+        "with automated preprocessing and diagnostic visualizations. When Stage 2 holdout partitioning is enabled, "
+        "the training partition fits the models and the separate holdout partition is used for evaluation."
         "</div>",
         unsafe_allow_html=True
     )
@@ -2698,11 +2706,10 @@ elif S["step"] == "communication":
             with st.spinner("Training baseline machine learning models across Scikit-Learn and XGBoost..."):
                 active_target = S.get("target_col") or auto_detect_target(df, S["col_types"])
                 task_res = recommend_task(df, active_target, S["col_types"])
-                
-                custom_split_arg = None
+
+                holdout_data = None
                 if S.get("train_test_split_enabled") and S.get("train_df") is not None and S.get("test_df") is not None:
-                    # Leak-free mode: evaluate strictly on held-out test split
-                    pass
+                    holdout_data = S["test_df"]
 
                 run_cv_opt = S.get("chk_stage5_cv", False)
                 training_res = train_model(
@@ -2710,7 +2717,8 @@ elif S["step"] == "communication":
                     active_target,
                     task_res.get("task", "regression"),
                     S["col_types"],
-                    run_cross_validation=run_cv_opt
+                    run_cross_validation=run_cv_opt,
+                    holdout_df=holdout_data,
                 )
                 S["trained_model_results"] = training_res
                 st.rerun()
@@ -2732,6 +2740,22 @@ elif S["step"] == "communication":
             n_ts = trained_res.get("n_test_samples", 0)
             target_name = trained_res.get("target_col", S.get("target_col", "Target"))
             task_type_label = trained_res.get("task", "Supervised Learning").replace("_", " ").title()
+            split_label = {
+                "stage2_holdout": "Stage 2 held-out test partition",
+                "internal_80_20": "Internal random 80/20 split",
+                "custom": "Custom evaluation split",
+            }.get(trained_res.get("evaluation_split"), "Evaluation split")
+
+            st.caption(f"Evaluation data: {split_label}. Preprocessing is fitted on training rows only.")
+            excluded_target_features = [
+                feature for feature in trained_res.get("excluded_target_derived_features", [])
+                if feature != target_name
+            ]
+            if excluded_target_features:
+                st.warning(
+                    "Excluded columns that appear derived from the prediction target "
+                    f"({target_name}): {', '.join(excluded_target_features)}."
+                )
 
             st.markdown(f"""
             <div style="background:#F0FDF4; border:1px solid #BBF7D0; border-left:4px solid #10B981; border-radius:10px; padding:14px 20px; margin:14px 0 20px;">

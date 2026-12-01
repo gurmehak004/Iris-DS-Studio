@@ -40,11 +40,33 @@ def to_numpy_compatible_df(df_in: pd.DataFrame, feature_cols: List[str], col_typ
         is_num = ctype == "numeric" or pd.api.types.is_numeric_dtype(s)
         
         if is_num:
-            clean_data[col] = s.to_numpy(dtype=float, na_value=np.nan)
+            clean_data[col] = pd.to_numeric(s, errors="coerce").to_numpy(dtype=float, na_value=np.nan)
         else:
             clean_data[col] = s.to_numpy(dtype=object, na_value=np.nan)
             
     return pd.DataFrame(clean_data, index=df_in.index)
+
+
+def _target_derived_columns(df: pd.DataFrame, target_col: str) -> set:
+    suffixes = (
+        "_standardized", "_normalized", "_encoded", "_minmax",
+        "_log1p", "_scaled", "_binary", "_zscore", "_label", "_log",
+    )
+    target_bases = {target_col}
+    for suffix in suffixes:
+        if target_col.lower().endswith(suffix):
+            target_bases.add(target_col[:-len(suffix)])
+            break
+
+    related = set(target_bases)
+    target_values = set(df[target_col].dropna().astype(str))
+    for base in target_bases:
+        if base in df.columns and base != target_col:
+            target_values.update(df[base].dropna().astype(str))
+        related.update(f"{base}_{value}" for value in target_values)
+        related.update(f"{base}{suffix}" for suffix in suffixes)
+
+    return related.intersection(df.columns)
 
 
 # ── Target Detection & Task Recommendation ────────────────────────────────────
@@ -189,6 +211,7 @@ def train_model(
     col_types: Dict[str, str],
     custom_splits: Optional[Tuple[pd.DataFrame, pd.DataFrame, Any, Any]] = None,
     run_cross_validation: bool = False,
+    holdout_df: Optional[pd.DataFrame] = None,
 ) -> Dict[str, Any]:
     """
     Trains a portfolio of baseline models (Linear/Logistic, Random Forest, XGBoost).
@@ -201,19 +224,32 @@ def train_model(
     if not target_col or target_col not in df.columns:
         return {"error": f"Target column '{target_col}' not found in dataset."}
 
-    # Identify candidate features (exclude target, ID columns, and empty columns)
+    if custom_splits is not None and holdout_df is not None:
+        return {"error": "Provide either custom_splits or holdout_df, not both."}
+
+    if holdout_df is not None and (holdout_df.empty or target_col not in holdout_df.columns):
+        return {"error": f"Holdout data must be non-empty and contain target column '{target_col}'."}
+
+    # Exclude the target and columns that directly encode or transform it.
+    target_derived_cols = _target_derived_columns(df, target_col)
     feature_cols = [
         c for c in df.columns
-        if c != target_col
+        if c not in target_derived_cols
         and col_types.get(c) not in ("id", "empty")
         and not c.endswith(("_id", "Id", "ID"))
     ]
+    if holdout_df is not None:
+        feature_cols = [c for c in feature_cols if c in holdout_df.columns]
 
     if not feature_cols:
         return {"error": "No usable feature columns found for training."}
 
     # Prepare numpy-compatible features
     X_clean = to_numpy_compatible_df(df, feature_cols, col_types)
+    X_holdout = (
+        to_numpy_compatible_df(holdout_df, feature_cols, col_types)
+        if holdout_df is not None else None
+    )
     preprocessor, used_cols = build_preprocessor(X_clean, feature_cols, col_types)
 
     if preprocessor is None or len(used_cols) == 0:
@@ -236,6 +272,20 @@ def train_model(
         n_classes = len(le.classes_)
         if n_classes < 2:
             return {"error": f"Target column '{target_col}' contains only 1 class. Classification requires at least 2 distinct classes."}
+        if holdout_df is not None:
+            holdout_target = holdout_df[target_col]
+            holdout_mask = holdout_target.notna().to_numpy(dtype=bool)
+            X_test = X_holdout.iloc[holdout_mask].reset_index(drop=True)
+            holdout_labels = holdout_target[holdout_mask].astype(str)
+            unknown_labels = sorted(set(holdout_labels) - set(le.classes_))
+            if unknown_labels:
+                return {
+                    "error": (
+                        f"Holdout target '{target_col}' contains classes not present in training: "
+                        f"{', '.join(unknown_labels)}."
+                    )
+                }
+            y_test = le.transform(holdout_labels)
     else:
         # Regression
         y_num = pd.to_numeric(s_target, errors="coerce")
@@ -244,10 +294,22 @@ def train_model(
             return {"error": "Too few valid numeric target observations (minimum 10 rows required)."}
         X_clean = X_clean.iloc[mask].reset_index(drop=True)
         y_clean = y_num[mask].to_numpy(dtype=float)
+        if holdout_df is not None:
+            holdout_target = pd.to_numeric(holdout_df[target_col], errors="coerce")
+            holdout_mask = holdout_target.notna().to_numpy(dtype=bool)
+            X_test = X_holdout.iloc[holdout_mask].reset_index(drop=True)
+            y_test = holdout_target[holdout_mask].to_numpy(dtype=float)
+
+    if holdout_df is not None and len(y_test) == 0:
+        return {"error": f"Holdout data has no valid target values in '{target_col}'."}
 
     # Train / Test Splitting
     if custom_splits is not None:
         X_train, X_test, y_train, y_test = custom_splits
+        evaluation_split = "custom"
+    elif holdout_df is not None:
+        X_train, y_train = X_clean, y_clean
+        evaluation_split = "stage2_holdout"
     else:
         # Stratify classification if every class has at least 2 instances
         stratify_arr = None
@@ -259,6 +321,7 @@ def train_model(
         X_train, X_test, y_train, y_test = train_test_split(
             X_clean, y_clean, test_size=0.20, random_state=42, stratify=stratify_arr
         )
+        evaluation_split = "internal_80_20"
 
     # Define model portfolios
     models: Dict[str, Pipeline] = {}
@@ -424,6 +487,8 @@ def train_model(
         "leaderboard": leaderboard,
         "results": results,
         "feature_cols": used_cols,
+        "excluded_target_derived_features": sorted(target_derived_cols),
+        "evaluation_split": evaluation_split,
         "n_train_samples": len(X_train),
         "n_test_samples": len(X_test),
         "label_encoder": le,
