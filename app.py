@@ -1209,9 +1209,6 @@ if S["step"] == "business_collection":
                 st.error(f"Could not read this file. Check that it is a supported CSV or Excel workbook. Details: {error}")
 
     if S["df"] is not None:
-        if st.button("Next: Data Cleaning & Preprocessing Studio →", type="primary", key="btn_business_next_top", use_container_width=True):
-            next_step("business_collection")
-
         df = S["df"]
         meta = S["meta"]
         col_types = S["col_types"]
@@ -1229,6 +1226,9 @@ if S["step"] == "business_collection":
             help="Iris suggests a target from column names. Confirm or change it to the outcome you actually want to predict.",
         )
         S["target_col"] = selected_target
+
+        if st.button("Next: Data Cleaning & Preprocessing Studio →", type="primary", key="btn_business_next_top", use_container_width=True):
+            next_step("business_collection")
 
         # Data Science Lifecycle Step 1 Diagnostic: Problem Formulation
         task_info = recommend_task(df, selected_target, col_types)
@@ -1963,6 +1963,11 @@ elif S["step"] == "eda":
 
     df = S["df"]
     col_types = S["col_types"]
+    active_eda_target = S.get("target_col")
+    if active_eda_target in df.columns:
+        st.info(f"Target-specific EDA charts are using **{active_eda_target}**. Change the target in Stage 1 if this is not the outcome you want to analyze.")
+    else:
+        st.warning("No valid target is selected. Choose the prediction target in Stage 1 to generate target-specific EDA charts.")
 
     if S["col_stats"] is None:
         with st.spinner("Computing statistics..."):
